@@ -43,7 +43,7 @@ Windows 데스크톱 프로그램이다. 실무 사용자는 생산부장 1명 �
 | 브랜치 | `feature/server-api` (`Estimate`에서 분기) — **`Estimate`·`main`에 미병합** |
 | 원격 | `origin` = `https://github.com/smhwang1984-lab/estimate.git` |
 | 주 개발 브랜치 | `Estimate` (기본 브랜치는 `main`이지만 실제 작업은 `Estimate`에서 해 왔다) |
-| 설치 파일 | `installer\Output\MachineEstimate_Setup_v1.9.0.exe`, 서버 `installer\Output\estimate_server_v1.3.0.zip` |
+| 설치 파일 | `installer\Output\MachineEstimate_Setup_v1.10.0.exe`, 서버 `installer\Output\estimate_server_v1.4.0.zip` |
 | Python | 3.14 / openpyxl 3.1.5 / **PyInstaller 6.22.3** (6.21은 Tcl/Tk 9 Python에서 실행 불가 — 아래 v1.3.0 절) |
 | 서버 Python | 3.12 (Docker `python:3.12-slim`) / fastapi 0.115.6 / uvicorn 0.34.0 / pydantic 2.10.4 / SQLite 내장 |
 | 빌드 형태 | onedir (`dist\Estimate\Estimate.exe` + `_internal\`) |
@@ -559,6 +559,7 @@ v0.1.1의 **가공조건 산출기는 카드를 읽기만 한다**는 것도 기
   (실제 SyncManager + 로컬 서버 + 가짜 PC B: 신규 동시 업로드·번호 충돌·다른 칸 병합·같은 칸 충돌 선택·[나중에]·입력창 지연 병합).
   Python 3.14에서는 requirements의 고정 버전이 안 깔려 fastapi·httpx·pytest·uvicorn을 버전 없이 설치해 돌렸다.
 - **NAS 재배포 필요**: 서버 1.4.0(estimate_server ZIP). 옛 서버는 append가 없어 병합 저장(PUT+3-way)으로만 동작한다.
+- 산출물: `MachineEstimate_Setup_v1.10.0.exe`, `estimate_server_v1.4.0.zip`(NAS 재배포·컨테이너 재시작 확인 완료, 둘 다 .gitignore 대상).
 - 미확인: 실제 화면(Tk)에서 충돌 창 모양, 두 대 실제 PC 시험. 헤드리스 스텁 앱으로만 검증했다.
 
 ## v1.9.0 도구 모음 아이콘 (2026-10-29, 서버 변경 없음 1.3.0)
