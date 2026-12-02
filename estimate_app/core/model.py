@@ -1,7 +1,9 @@
 """견적 카드 한 건의 자료 구조와, 그 위에서 도는 값 변환·검색 규칙."""
 
+import hashlib
 import math
 import re
+import uuid
 from datetime import datetime
 
 from .config import MACHINE_KEYS
@@ -11,10 +13,38 @@ TEXT_KEYS = ["part_no", "part_name", "comment", "material", "size"]
 SEARCH_KEYS = ["part_no", "part_name", "model"]
 
 
+def new_uid():
+    """카드의 고유 식별자(v1.10.0). `no`는 PC마다 겹칠 수 있어 여러 PC가 합칠 때 쓸 수 없다."""
+    return uuid.uuid4().hex[:16]
+
+
+def legacy_uid(item):
+    """uid 없이 저장된 옛 카드의 식별자. 같은 카드는 어느 PC가 읽어도 같은 값이 나와야 하므로
+    (PC마다 무작위로 붙이면 같은 카드가 둘로 갈라져 합칠 때 중복된다) 바뀌지 않는 칸에서 뽑는다."""
+    seed = f"{item.get('no')}|{item.get('added_at', '')}|{item.get('registered_at', '')}"
+    return "L" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:15]
+
+
+def adopt_uid(item, raw):
+    """저장돼 있던 값(raw)을 덮어쓴 카드(item)에 uid를 맞춘다. raw에 uid가 없으면 옛 카드 규칙."""
+    item["uid"] = str(raw.get("uid") or "") or legacy_uid(item)
+
+
+def ensure_uids(items):
+    """uid가 없는 카드에 붙인다. 붙인 개수를 돌려준다."""
+    count = 0
+    for item in items:
+        if not item.get("uid"):
+            item["uid"] = new_uid()
+            count += 1
+    return count
+
+
 def create_blank_item(no):
     now = datetime.now()
     item = {
         "no": no,
+        "uid": new_uid(),
         "created_at": now.strftime("%Y-%m-%d"),
         "added_at": now.strftime("%Y-%m-%d %H:%M:%S"),
         "source_file": "",

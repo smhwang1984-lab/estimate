@@ -43,7 +43,7 @@ from datetime import datetime
 
 from . import datastore, remote
 from .. import APP_VERSION
-from .model import create_blank_item, has_item_data
+from .model import adopt_uid, create_blank_item, has_item_data
 
 FILE_EXT = ".json"
 
@@ -331,6 +331,26 @@ def save_entry(title, items, path=None, base_mtime=_UNSET):
     return {"path": path, "mtime": mtime, "count": len(kept)}
 
 
+def append_entry(path, items):
+    """서버 견적 뒤에 카드를 덧붙인다(v1.10.0). (결과, 오류).
+
+    결과: {"loaded": 서버가 합친 뒤의 견적(load_entry와 같은 모양), "renumbered": [...]}.
+    서버가 번호를 다시 매겼을 수 있으므로 호출한 쪽은 `loaded`를 기준으로 화면을 맞춘다.
+    """
+    if not is_server_path(path) or not datastore.is_server():
+        return None, remote.REASON_MISSING
+    kept = [item for item in items if has_item_data(item)]
+    body, error = remote.append_estimate(datastore.get_data_dir(), _server_title(path), kept, _who())
+    if error:
+        return None, error
+    mtime = body.get("mtime")
+    _SERVER_SEEN[path] = mtime
+    payload = dict(body["payload"])
+    payload.setdefault("title", _server_title(path))
+    return {"loaded": _loaded(payload, path, mtime),
+            "renumbered": body.get("renumbered") or []}, None
+
+
 def load_entry(path):
     """저장한 견적을 읽어 카드 목록으로 돌려준다. (내용, 오류).
 
@@ -361,6 +381,7 @@ def _loaded(payload, path, mtime):
             continue
         item = create_blank_item(raw_item.get("no", 0))
         item.update(raw_item)
+        adopt_uid(item, raw_item)
         items.append(item)
     return {
         "title": str(payload.get("title") or os.path.splitext(os.path.basename(path))[0]),

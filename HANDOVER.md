@@ -96,6 +96,7 @@ estimate_server/            ★ v1.3.0 신설. 견적 API 서버(FastAPI + SQLit
   backup.py                 매일 23:40 스냅샷, 30일 보관
   config.py                 버전(SERVER_VERSION / API_VERSION)과 환경변수
   tests/test_api.py         서버 테스트(pytest)
+tests/                      ★ v1.10.0 클라이언트 병합 테스트(test_merge.py)와 동기화 e2e(e2e_merge_sync.py)
   DEPLOY_Synology.md        NAS 배포·확인·백업·복구 절차
 견적_산정/양식/견적용.xlsx   ★ 견적 양식 원본. 이 파일 구조가 곧 도메인 규칙이다
 Machine_Estimate.spec       PyInstaller 설정(EXCLUDES 주의, 6절 참고)
@@ -531,6 +532,34 @@ v0.1.1의 **가공조건 산출기는 카드를 읽기만 한다**는 것도 기
 크면 `_shrink_to_fit`으로 모든 열을 여유 폭(현재 폭 − 최소 40px) 비율로 줄인다. 남으면 기존대로 품명·Comment가
 나눠 갖는다. 최소 폭까지 줄여도 모자란 극단적으로 좁은 창에서만 가로 스크롤바가 나온다(기본 최소 창 1000px에서는
 안 나온다). 저장된 열 폭 설정·열 폭 끌기 규칙은 그대로다. 화면 테스트 36/36(좁은 창·넓은 창 추가).
+
+## v1.10.0 여러 PC 동시 업로드 병합 (2026-12-02, 서버 1.4.0)
+
+문제: "견적"은 통째 JSON 한 덩어리라, 두 PC가 같은 버전에서 신규품목을 이관하면 늦게 올린 쪽이 409 후 양자택일
+(서버 내용 불러오기 / 내 내용으로 덮어쓰기)만 가능했고 어느 쪽이든 한쪽 신규품목이 사라졌다. 카드 번호(`no`)도 PC마다
+`max+1`로 겹쳤다.
+
+- **카드 식별자 `uid`**(`core/model.py`): `create_blank_item`이 붙인다. uid 없이 저장된 옛 카드는 `legacy_uid`(no·added_at·
+  registered_at 해시)라 **어느 PC가 읽어도 같은 값** — 무작위로 붙이면 같은 카드가 PC마다 달라져 병합 때 중복된다.
+  불러오기(`library._loaded`)·세션 복원(`session.load`)이 `adopt_uid`로 맞춘다.
+- **1단계 — 덧붙이기**: 서버 `POST /estimates/{title}/append`(`store.append_items`). base_mtime 없이 한 트랜잭션에서 뒤에 붙이고,
+  `no`가 겹치면 서버가 max+1로 다시 매기며(order_key도 같이), 같은 uid는 건너뛴다(재전송 안전). 응답에 합쳐진 payload 전체가 온다.
+  클라이언트는 base 대비 변경이 '새 카드 추가'뿐일 때만 이 길로 올린다(`sync._pure_additions`). 옛 서버(404)면 `use_append=False`로
+  보통 저장으로 내려간다. API_VERSION은 그대로 1(추가만 했다).
+- **2단계 — 3-way 병합**(`core/merge.py`, 화면·서버 모름): base(`sync.base_items`=마지막으로 서버와 맞춘 카드)·mine·theirs를 uid로
+  짝지어 카드 단위로 합친다. 다른 칸 수정은 칸 단위 자동 병합, 같은 칸·삭제 vs 수정만 충돌. 충돌 기본값은 서버 쪽.
+  PUT이 409면 `sync._begin_merge` → 서버 내용 받기 → `_rebase`(합침) → `_adopt`(화면 교체, 서버 mtime을 기준으로 다시 올림).
+  또 409면 최대 5회(`MAX_MERGE_ATTEMPTS`) 반복, 넘으면 옛 충돌 알림으로. 남이 저장했는데 내 변경도 있을 때(`_on_library_checked`)도 같은 길.
+- **충돌 창**(`ui/merge_dialog.py`): 충돌 칸만 내 값/상대 값 라디오로 묻는다(사용자 결정: 반드시 묻기). [나중에]면 아무것도 올리지
+  않고 알림 줄 [충돌 해결 / 서버 내용 불러오기 / 내 내용으로 덮어쓰기]. 입력창(popup)이 열려 있으면 카드를 바꿀 수 없어 닫힐 때까지
+  미뤘다가(`merge_waiting`, `_poll`이 감시) 이어서 합친다. base를 모르면(껐다 켠 뒤 안 올린 변경이 있던 경우) 옛 방식으로 내려간다.
+- **[견적 저장]**(`library_dialog.save_single_card`): 다른 PC가 먼저 저장했어도 덮어쓰기 질문 대신 `sync.request_merge()`로 합쳐 올린다.
+- **번호 재배정**: 겹칠 때만 내 카드 번호가 바뀌고 알림 줄에 알린다(사용자 결정: 서버 배정 번호가 최종).
+- **테스트**: 서버 pytest 50/50(append 7건 추가), `tests/test_merge.py` 12/12(병합 규칙), `tests/e2e_merge_sync.py` 21/21
+  (실제 SyncManager + 로컬 서버 + 가짜 PC B: 신규 동시 업로드·번호 충돌·다른 칸 병합·같은 칸 충돌 선택·[나중에]·입력창 지연 병합).
+  Python 3.14에서는 requirements의 고정 버전이 안 깔려 fastapi·httpx·pytest·uvicorn을 버전 없이 설치해 돌렸다.
+- **NAS 재배포 필요**: 서버 1.4.0(estimate_server ZIP). 옛 서버는 append가 없어 병합 저장(PUT+3-way)으로만 동작한다.
+- 미확인: 실제 화면(Tk)에서 충돌 창 모양, 두 대 실제 PC 시험. 헤드리스 스텁 앱으로만 검증했다.
 
 ## v1.9.0 도구 모음 아이콘 (2026-10-29, 서버 변경 없음 1.3.0)
 

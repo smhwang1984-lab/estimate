@@ -62,14 +62,16 @@ from datetime import datetime
 
 from tkinter import messagebox
 
-from ..core import datastore, editlock, library, remote, settings as settings_store
-from ..core.model import has_item_data
+from ..core import datastore, editlock, library, merge, remote, settings as settings_store
+from ..core.model import ensure_uids, has_item_data
+from .merge_dialog import ask_merge_choices
 
 WAIT_SECONDS = 25
 PUSH_DELAY_MS = 800
 POLL_MS = 150
 RETRY_SECONDS = (2, 5, 10)
 INFO_HIDE_MS = 8000
+MAX_MERGE_ATTEMPTS = 5   # 합치는 사이 또 남이 저장하는 일이 이만큼 이어지면 사용자에게 넘긴다
 
 
 def _stamp(mtime):
@@ -99,6 +101,12 @@ class SyncManager:
         self.pushing_summary = ""
         self.pending_settings = False  # 설정창이 닫히면 다시 읽을 것
         self.single_offered = None     # 공유 견적 불러오기를 알린 그 견적의 mtime(같은 버전은 한 번만 알린다)
+        self.base_items = None         # 서버와 마지막으로 맞춘 카드 전체(병합의 base). 모르면 None
+        self.merge_waiting = False     # 입력창이 열려 있어 합치기를 미뤄 둔 상태
+        self.pending_merge = None      # (서버 견적, base, 바뀐 번호, 덧붙임 여부) — 미뤄 둔 합치기에 쓸 값
+        self.merge_attempts = 0
+        self.merge_dialog_open = False
+        self.use_append = True         # 서버가 /append를 모르면(옛 서버) 끈다
 
     # ---------- 변경 내용 요약 (v1.5.0) ----------
 
@@ -136,12 +144,21 @@ class SyncManager:
             return f"{source[nos[0]][1]}{extra} {kind}"
         return " · ".join(f"{kind} {len(nos)}건" for kind, nos, _ in groups)
 
+    @staticmethod
+    def _live_copy(items):
+        return [deepcopy(item) for item in items if has_item_data(item)]
+
     def reset_baseline(self):
         """화면이 보관함 견적을 새로 불러왔거나 저장했을 때(set_library_current) 기준점을 다시 잡는다."""
         if self.app.library_current:
             self.baseline = self._make_baseline(self.app.data)
+            self.base_items = self._live_copy(self.app.data)
         else:
             self.baseline = {}
+            self.base_items = None
+        self.pending_merge = None
+        self.merge_waiting = False
+        self.merge_attempts = 0
         self.app.set_sync_status(None)
 
     def _pending_summary(self):
@@ -253,6 +270,9 @@ class SyncManager:
             self.app.update_edit_ui()
             self.app.show_notice("🔒 편집 암호가 바뀌어 읽기 전용으로 돌아갔습니다. 새 암호를 입력해 주세요.",
                                  "warn", auto_hide=True)
+        if self.merge_waiting and not self.app.open_popups:
+            self.merge_waiting = False
+            self._resume_merge()
         if self.pending_settings and self.app.settings_window is None:
             self.pending_settings = False
             self._reload_settings("remote")
@@ -455,7 +475,13 @@ class SyncManager:
             return
         if error or mtime is None or mtime == current.get("mtime"):
             return
-        if self.app.library_dirty() or self.app.open_popups:
+        if self.app.library_dirty():
+            # v1.10.0: 내 변경과 남의 변경을 카드 단위로 합친다. 합칠 수 없는 것만 사용자에게 묻는다.
+            # 이미 합치는 중이거나 올리는 중이면 건너뛴다(올리는 쪽이 409를 받으면 알아서 합친다).
+            if not (self.conflict or self.merge_dialog_open or self.merge_waiting or self.push_running):
+                self._begin_merge()
+            return
+        if self.app.open_popups:
             self._enter_conflict(current, mtime)
             return
         self._load_remote(path)
@@ -578,17 +604,45 @@ class SyncManager:
         if self.push_running:
             self.push_again = True
             return
+        ensure_uids(self.app.data)
         items = deepcopy(self.app.data)
         signature = library.content_signature(items)
         self.pushing_summary = self._pending_summary()
         self.app.set_sync_status("서버에 저장 중…", "info")
         self.push_running = True
 
+        added = self._pure_additions(items)
+        if added:
+            # 신규 카드만 늘었다면 서버에 '덧붙이기'를 시킨다. 다른 PC가 동시에 올려도 충돌하지 않는다.
+            def append_work():
+                result, error = library.append_entry(current["path"], added)
+                return current, items, result, error
+            self._submit("appended", append_work)
+            return
+
         def work():
             result = library.save_entry(current["title"], items, path=current["path"],
                                         base_mtime=current.get("mtime"))
             return current, signature, result, library.get_last_error(), items
         self._submit("pushed", work)
+
+    def _pure_additions(self, items):
+        """base 대비 변경이 '새 카드 추가'뿐이면 그 카드들. 수정·삭제가 섞였거나 base를 모르면 None."""
+        if not self.use_append or self.base_items is None:
+            return None
+        base = {item["uid"]: item for item in self.base_items if item.get("uid")}
+        live = [item for item in items if has_item_data(item) and item.get("uid")]
+        mine = {item["uid"] for item in live}
+        if any(uid not in mine for uid in base):
+            return None
+        added = []
+        for item in live:
+            old = base.get(item["uid"])
+            if old is None:
+                added.append(item)
+            elif not merge.same_content(old, item):
+                return None
+        return added or None
 
     def _on_pushed(self, data):
         self.push_running = False
@@ -599,8 +653,10 @@ class SyncManager:
         if current is None or current["path"] != sent["path"]:
             return
         if result is not None:
+            self.merge_attempts = 0
             self.app.library_current.update({"mtime": result["mtime"], "sig": signature})
             self.baseline = self._make_baseline(items)
+            self.base_items = self._live_copy(items)
             self.app.save_session(sync=False)
             detail = f" — {self.pushing_summary}" if self.pushing_summary else ""
             self.app.set_sync_status(f"✓ 서버에 저장됨 {datetime.now():%H:%M:%S}{detail}", "success")
@@ -614,9 +670,7 @@ class SyncManager:
             self.app.set_sync_status("🔒 읽기 전용 — 편집 암호를 입력해야 서버에 저장됩니다", "warn")
             return
         if error == remote.REASON_CONFLICT:
-            def work():
-                return library.peek_mtime(sent["path"])
-            self._submit("conflict_detected", work)
+            self._begin_merge()
             return
         # 못 닿은 경우: 연결 감시가 '끊김'을 띄우고 다시 붙을 때 schedule_push로 올린다. 서버가
         # 살아 있는데 저장만 실패했을 때(서버 오류)는 감시가 모르므로 여기서 직접 다시 시도한다.
@@ -632,6 +686,155 @@ class SyncManager:
             self._on_library_checked((current["path"], (None, remote.REASON_MISSING)))
             return
         self._enter_conflict(current, mtime)
+
+    # ---------- 동시 수정 병합 (v1.10.0) ----------
+
+    def can_merge(self):
+        return self.is_active() and self.base_items is not None and self._current_server_entry() is not None
+
+    def request_merge(self):
+        """[견적 저장]처럼 사용자가 직접 올릴 때: 서버의 지금 내용과 합친 뒤 올린다."""
+        self.conflict = False
+        self.merge_attempts = 0
+        self._begin_merge()
+
+    def _begin_merge(self):
+        """서버의 지금 견적을 받아 내 변경 위에 합친다(받아 오는 것은 작업 스레드)."""
+        current = self._current_server_entry()
+        if current is None or self.merge_dialog_open:
+            return
+        path = current["path"]
+        if self.base_items is None or self.merge_attempts >= MAX_MERGE_ATTEMPTS:
+            # 기준을 모르거나(껐다 켠 뒤) 합치는 사이 계속 남이 저장했다. 옛 방식으로 사용자에게 넘긴다.
+            self.merge_attempts = 0
+            self._submit("conflict_detected", lambda: library.peek_mtime(path))
+            return
+        self.merge_attempts += 1
+        self.app.set_sync_status("↻ 다른 PC 변경과 병합 중…", "info")
+        self._submit("merge_fetched", lambda: (path, library.load_entry(path)))
+
+    def _on_merge_fetched(self, result):
+        if isinstance(result, Exception):
+            return
+        path, (payload, error) = result
+        current = self._current_server_entry()
+        if current is None or current["path"] != path:
+            return
+        if error == remote.REASON_MISSING:
+            self._on_library_checked((path, (None, remote.REASON_MISSING)))
+            return
+        if error:
+            self.app.set_sync_status("● 서버 내용을 읽지 못했습니다 — 5초 뒤 다시 시도합니다", "danger")
+            self.app.root.after(5000, self._begin_merge)
+            return
+        self._rebase(payload, self.base_items)
+
+    def _on_appended(self, data):
+        self.push_running = False
+        if isinstance(data, Exception):
+            return
+        sent, items, result, error = data
+        current = self._current_server_entry()
+        if current is None or current["path"] != sent["path"]:
+            return
+        if result is None:
+            if error in (remote.REASON_MISSING, remote.REASON_SERVER_ERROR, remote.REASON_BROKEN):
+                self.use_append = False    # 옛 서버 등. 보통의 저장 + 병합으로 처리한다.
+                self.schedule_push(force=True)
+                return
+            self._on_pushed((sent, library.content_signature(items), None, error, items))
+            return
+        # 서버가 합쳐 준 결과를 '서버의 지금 내용'으로 보고, 보낸 시점의 내 카드를 base로 맞춘다.
+        # 그동안 내가 더 고친 것(있다면)과 다른 PC의 변경도 같은 방식으로 합쳐진다.
+        self._rebase(result["loaded"], self._live_copy(items), renumbered=result["renumbered"], pushed=True)
+
+    def _resume_merge(self):
+        pending, self.pending_merge = self.pending_merge, None
+        if pending is not None:
+            theirs, base, renumbered, pushed = pending
+            self._rebase(theirs, base, renumbered=renumbered, pushed=pushed)
+        elif self.app.library_dirty():
+            self._begin_merge()
+
+    def _rebase(self, theirs, base, renumbered=None, pushed=False):
+        """서버 내용(theirs) 위에 내 변경을 합쳐 화면에 반영한다. 충돌은 사용자에게 묻는다."""
+        if self.app.open_popups:
+            # 입력창은 카드를 직접 붙잡고 있어 화면 카드를 바꿀 수 없다. 닫히면 이어서 합친다.
+            self.pending_merge = (theirs, base, renumbered, pushed)
+            self.merge_waiting = True
+            self.app.set_sync_status("● 다른 PC의 변경이 있습니다 — 입력창을 닫으면 자동으로 합칩니다", "warn")
+            return
+        result = merge.three_way(base, self.app.data, theirs["items"])
+        if result.conflicts:
+            self._ask_conflicts(result, theirs, base)
+            return
+        self._adopt(result, theirs, None, pushed, renumbered)
+
+    def _ask_conflicts(self, result, theirs, base):
+        who = theirs.get("saved_by") or "다른 PC"
+        self.merge_dialog_open = True
+        self.app.set_sync_status("● 같은 항목을 동시에 수정했습니다 — 선택이 필요합니다", "warn")
+        try:
+            choices = ask_merge_choices(self.app, result.conflicts, who)
+        finally:
+            self.merge_dialog_open = False
+        if choices is None:
+            self.conflict = True
+            self.app.show_notice(
+                f"{who}와 같은 항목을 동시에 수정했습니다({len(result.conflicts)}건). 고르기 전까지 서버에 올리지 않습니다.",
+                "warn", actions=[("충돌 해결", self.retry_merge),
+                                 ("서버 내용 불러오기", self.take_server),
+                                 ("내 내용으로 덮어쓰기", self.keep_mine)])
+            return
+        # 창이 떠 있는 동안 내 카드가 바뀌었을 수 있으니 같은 서버 내용으로 다시 합쳐 선택을 적용한다.
+        fresh = merge.three_way(base, self.app.data, theirs["items"])
+        self.conflict = False
+        self._adopt(fresh, theirs, choices, False, None)
+
+    def retry_merge(self):
+        self.app.hide_notice()
+        self.request_merge()
+
+    def _adopt(self, result, theirs, choices, pushed, server_renumbered):
+        current = self._current_server_entry()
+        if current is None:
+            return
+        items, renumbered = merge.finalize(result, choices)
+        renumbered = list(server_renumbered or []) + renumbered
+        extras = [item for item in self.app.data if not has_item_data(item)]
+        theirs_uids = {item.get("uid") for item in theirs["items"]}
+        for item in items:
+            if item.get("uid") in theirs_uids:
+                item["save_pending"] = False
+                item["is_new_registration"] = False
+        self.app.data = items + extras
+        self.app.selected_nos = {no for no in self.app.selected_nos
+                                 if any(item.get("no") == no for item in self.app.data)}
+        self.app.last_deleted = []
+        # 서버의 지금 상태를 기준으로 다시 맞춘다. 내용이 서버와 다르면(=내 변경이 남아 있으면) 올린다.
+        self.app.library_current.update({"mtime": theirs["mtime"],
+                                         "sig": library.content_signature(theirs["items"])})
+        self.baseline = self._make_baseline(theirs["items"])
+        self.base_items = self._live_copy(theirs["items"])
+        self.app.save_session(sync=False)
+        self.app.refresh_table(True)
+        self.app.set_sync_status(None)
+        summary = merge.describe(result, renumbered)
+        who = theirs.get("saved_by") or "다른 PC"
+        if pushed:
+            text = "✓ 서버에 신규품목을 추가했습니다"
+            if renumbered:
+                low, high = min(r["new"] for r in renumbered), max(r["new"] for r in renumbered)
+                span = f"{low}" if low == high else f"{low}~{high}"
+                text += f" — 다른 PC가 먼저 올려 번호가 NO.{span}으로 바뀌었습니다"
+            self.app.show_notice(text, "success", auto_hide=True)
+        elif summary:
+            self.app.show_notice(f"✓ 내 변경과 {who}의 변경을 합쳤습니다 — {summary}", "success", auto_hide=True)
+        if self.app.library_dirty():
+            self.schedule_push(force=True)
+        else:
+            self.merge_attempts = 0
+            self.app.set_sync_status(f"✓ 서버에 저장됨 {datetime.now():%H:%M:%S}", "success")
 
     # ---------- 보관함 창 ----------
 

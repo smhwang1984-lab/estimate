@@ -14,7 +14,7 @@ import json
 from datetime import datetime
 
 from . import datastore, paths
-from .model import create_blank_item, has_item_data
+from .model import adopt_uid, create_blank_item, has_item_data
 
 SESSION_FILE = "session_state.json"
 
@@ -57,6 +57,7 @@ def load():
     for raw_item in payload.get("items", []):
         item = create_blank_item(raw_item.get("no", 0))
         item.update(raw_item)
+        adopt_uid(item, raw_item)
         items.append(item)
     new_items = []
     for raw_item in payload.get("new_items", []):
@@ -64,6 +65,7 @@ def load():
             continue
         item = create_blank_item(raw_item.get("no", 0))
         item.update(raw_item)
+        adopt_uid(item, raw_item)
         item["is_new_registration"] = bool(item.get("is_new_registration", True))
         new_items.append(item)
     library = payload.get("library")

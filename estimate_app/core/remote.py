@@ -167,6 +167,18 @@ def put_estimate(base, title, payload, base_mtime, saved_by):
     return body, error
 
 
+def append_estimate(base, title, items, saved_by):
+    """견적에 카드를 덧붙인다(서버 1.4.0+). 기준 mtime 없이 받으므로 충돌하지 않는다.
+    (응답 dict(payload·renumbered 포함), 오류). 옛 서버는 REASON_MISSING."""
+    body, error = _request(base, "POST", _estimate_path(title) + "/append",
+                           {"items": items, "saved_by": saved_by})
+    if error:
+        return body, error
+    if not isinstance(body, dict) or not isinstance(body.get("payload"), dict):
+        return None, REASON_BROKEN
+    return body, None
+
+
 def delete_estimate(base, title, deleted_by):
     _body, error = _request(base, "DELETE", _estimate_path(title) + "?by=" + quote(deleted_by, safe=""))
     return error is None, error
