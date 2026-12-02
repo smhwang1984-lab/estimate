@@ -28,7 +28,7 @@
 
 ### 1-2. 서버 파일 올리기
 
-`estimate_server_v1.3.0.zip`을 `/volume1/docker/estimate_server/`에 푼다. 결과:
+`estimate_server_v1.4.0.zip`을 `/volume1/docker/estimate_server/`에 푼다. 결과:
 
 ```
 estimate_server/

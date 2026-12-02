@@ -363,6 +363,12 @@ def save_single_card(app):
     path = library.entry_path(title)
     existing_mtime = library.get_mtime(path)
     current = app.library_current or {}
+    if (existing_mtime is not None and library.is_changed_by_other(current, path, existing_mtime)
+            and current.get("path") == path and app.sync.can_merge()):
+        # v1.10.0: 다른 PC가 먼저 저장했어도 덮어쓰지 않고 카드 단위로 합쳐 올린다.
+        app.sync.request_merge()
+        app.show_notice("다른 PC의 변경과 합쳐 저장하는 중입니다…", "info", auto_hide=True)
+        return True
     if existing_mtime is not None and library.is_changed_by_other(current, path, existing_mtime):
         stamp = datetime.fromtimestamp(existing_mtime).strftime("%Y-%m-%d %H:%M:%S")
         if not messagebox.askyesno(
@@ -373,6 +379,10 @@ def save_single_card(app):
             return False
     result = library.save_entry(title, items)
     if result is None:
+        if library.get_last_error() == remote.REASON_CONFLICT and app.sync.can_merge():
+            app.sync.request_merge()
+            app.show_notice("다른 PC의 변경과 합쳐 저장하는 중입니다…", "info", auto_hide=True)
+            return True
         if library.get_last_error() == remote.REASON_CONFLICT:
             messagebox.showwarning(
                 "다른 PC가 먼저 저장했습니다",

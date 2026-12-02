@@ -458,3 +458,65 @@ def test_restore_twice_in_same_second_does_not_overwrite_source(client, data_dir
     # 곧바로 복원 직전 상태로 되돌린다 — 새 복원 직전 파일이 방금 파일을 덮으면 B가 사라진다
     assert client.post("/backup/restore", json={"name": safety}).status_code == 200
     assert titles(client) == ["A", "B"]
+
+
+# ---------- 카드 덧붙이기 (서버 1.4.0) ----------
+
+def append_url(title):
+    return url(title) + "/append"
+
+
+def card(no, uid, **extra):
+    return {"no": no, "uid": uid, "part_no": f"P-{no}", **extra}
+
+
+def test_append_two_pcs_both_land_and_numbers_do_not_collide(client):
+    client.put(url("견적"), json={"payload": {"items": [card(1, "a"), card(2, "b")]}, "base_mtime": None})
+    # 두 PC가 같은 번호(3, 4)로 신규를 만들어 거의 동시에 올린다.
+    first = client.post(append_url("견적"), json={"items": [card(3, "x1"), card(4, "x2")], "saved_by": "A"})
+    second = client.post(append_url("견적"), json={"items": [card(3, "y1"), card(4, "y2")], "saved_by": "B"})
+    assert first.status_code == 200 and second.status_code == 200
+    assert first.json()["renumbered"] == []
+    assert [r["new"] for r in second.json()["renumbered"]] == [5, 6]
+    items = client.get(url("견적")).json()["payload"]["items"]
+    assert [i["uid"] for i in items] == ["a", "b", "x1", "x2", "y1", "y2"]
+    assert [i["no"] for i in items] == [1, 2, 3, 4, 5, 6]
+
+
+def test_append_is_idempotent_by_uid(client):
+    client.put(url("견적"), json={"payload": {"items": [card(1, "a")]}, "base_mtime": None})
+    body = {"items": [card(2, "n1")], "saved_by": "A"}
+    assert client.post(append_url("견적"), json=body).json()["added"] == 1
+    again = client.post(append_url("견적"), json=body).json()
+    assert again["added"] == 0 and again["skipped"] == 1
+    assert len(client.get(url("견적")).json()["payload"]["items"]) == 2
+
+
+def test_append_moves_mtime_and_change_token(client):
+    first = client.put(url("견적"), json={"payload": {"items": [card(1, "a")]}, "base_mtime": None}).json()
+    token = client.get("/changes").json()["token"]
+    result = client.post(append_url("견적"), json={"items": [card(2, "b")]}).json()
+    assert result["mtime"] > first["mtime"]
+    assert client.get("/changes").json()["token"] != token
+
+
+def test_append_keeps_order_key_in_step_with_renumber(client):
+    client.put(url("견적"), json={"payload": {"items": [card(1, "a")]}, "base_mtime": None})
+    out = client.post(append_url("견적"), json={"items": [card(1, "n", order_key=-1)]}).json()
+    stored = [i for i in out["payload"]["items"] if i["uid"] == "n"][0]
+    assert stored["no"] == 2 and stored["order_key"] == -2
+
+
+def test_append_missing_estimate_is_404(client):
+    assert client.post(append_url("없음"), json={"items": [card(1, "a")]}).status_code == 404
+
+
+def test_append_needs_edit_password_when_set(client):
+    client.put(url("견적"), json={"payload": {"items": [card(1, "a")]}, "base_mtime": None})
+    client.post("/auth/password", json={"current": "", "new": "1234"})
+    assert client.post(append_url("견적"), json={"items": [card(2, "b")]}).status_code == 401
+
+
+def test_append_blocked_outside_lan(data_dir):
+    with make_client(("8.8.8.8", 1)) as c:
+        assert c.post(append_url("견적"), json={"items": []}).status_code == 403

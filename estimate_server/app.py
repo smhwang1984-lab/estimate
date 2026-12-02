@@ -33,7 +33,7 @@
 import ipaddress
 import threading
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -210,6 +210,30 @@ def put_estimate(title: str, body: EstimateBody, request: Request):
         return _fail(409, "conflict", "다른 곳에서 먼저 저장했습니다.", mtime=exc.current_mtime)
     _notify_change()
     return {"ok": True, **entry}
+
+
+class AppendBody(BaseModel):
+    items: List[Dict[str, Any]]
+    saved_by: str = Field(default="", max_length=200)
+
+
+@app.post("/estimates/{title}/append")
+def append_estimate(title: str, body: AppendBody, request: Request):
+    """견적에 카드를 덧붙인다(v1.4.0). base_mtime 없이 받는다 — 여러 PC의 동시 추가가 모두 들어가게."""
+    if not _db_ready():
+        return _fail(503, "server_error", "서버 DB를 사용할 수 없습니다.")
+    denied = _edit_denied(request)
+    if denied:
+        return denied
+    clean = _clean_title(title)
+    if not clean:
+        return _fail(400, "bad_title", "견적 이름이 올바르지 않습니다.")
+    found = store.append_items(clean, body.items, body.saved_by, _client_ip(request))
+    if found is None:
+        return _fail(404, "missing", "견적이 없습니다.")
+    _notify_change()
+    return {"ok": True, **found["entry"], "payload": found["payload"], "added": found["added"],
+            "skipped": found["skipped"], "renumbered": found["renumbered"]}
 
 
 @app.delete("/estimates/{title}")

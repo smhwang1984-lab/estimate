@@ -30,6 +30,7 @@ import json
 import os
 import sqlite3
 import time
+import uuid
 from contextlib import closing
 from datetime import datetime
 
@@ -248,6 +249,76 @@ def put_estimate(title, payload, base_mtime, saved_by, ip):
         conn.close()
     return {"title": title, "saved_at": saved_at, "saved_by": saved_by,
             "count": len(items), "mtime": mtime}
+
+
+def append_items(title, new_items, saved_by, ip):
+    """견적 뒤에 카드를 덧붙인다(v1.4.0). 기준 mtime을 보지 않는다 — 남의 카드를 건드리지 않는
+    '추가'는 충돌할 수 없으므로, 여러 PC가 동시에 신규품목을 올려도 모두 들어간다.
+
+    - 같은 uid가 이미 있으면 건너뛴다(응답을 못 받고 다시 보내도 중복되지 않는다).
+    - `no`가 기존 카드와 겹치면 서버가 max+1부터 다시 매긴다. 판정과 쓰기가 한 트랜잭션이라
+      두 PC가 같은 번호를 받는 일이 없다.
+    견적이 없으면 None. 성공하면 {"entry", "payload", "added", "skipped", "renumbered"}.
+    """
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM estimates WHERE title = ? AND deleted_at IS NULL",
+                           (title,)).fetchone()
+        if row is None:
+            conn.execute("ROLLBACK")
+            return None
+        stored = json.loads(row["payload"])
+        items = stored.get("items") if isinstance(stored.get("items"), list) else []
+        known = {item.get("uid") for item in items if isinstance(item, dict) and item.get("uid")}
+        used = {item.get("no") for item in items if isinstance(item, dict)}
+        top = max([n for n in used if isinstance(n, int) and not isinstance(n, bool)], default=0)
+
+        def order(item):
+            no = item.get("no")
+            return no if isinstance(no, int) and not isinstance(no, bool) else 10 ** 9
+
+        added, skipped, renumbered = 0, 0, []
+        for raw in sorted((i for i in new_items if isinstance(i, dict)), key=order):
+            item = dict(raw)
+            uid = str(item.get("uid") or "") or uuid.uuid4().hex[:16]
+            item["uid"] = uid
+            if uid in known:
+                skipped += 1
+                continue
+            no = item.get("no")
+            if isinstance(no, bool) or not isinstance(no, int) or no in used:
+                top = max(top, *[n for n in used if isinstance(n, int)], 0)
+                item["no"] = top + 1
+                if "order_key" in item:
+                    item["order_key"] = -item["no"]
+                renumbered.append({"uid": uid, "old": no, "new": item["no"]})
+            top = max(top, item["no"])
+            used.add(item["no"])
+            known.add(uid)
+            items.append(item)
+            added += 1
+
+        saved_at = _now_text()
+        stored.update({"items": items, "saved_at": saved_at, "saved_by": saved_by})
+        mtime = _next_mtime(row["mtime"])
+        conn.execute(
+            "UPDATE estimates SET payload = ?, item_count = ?, mtime = ?, saved_at = ?,"
+            " saved_by = ?, ip = ? WHERE title = ?",
+            (json.dumps(stored, ensure_ascii=False), len(items), mtime, saved_at, saved_by, ip, title))
+        _bump_library_rev(conn)
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+    return {"entry": {"title": title, "saved_at": saved_at, "saved_by": saved_by,
+                      "count": len(items), "mtime": mtime},
+            "payload": stored, "added": added, "skipped": skipped, "renumbered": renumbered}
 
 
 def delete_estimate(title, deleted_by, ip):
